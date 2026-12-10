@@ -1,0 +1,36 @@
+# MM-LargeCascadeBench
+# Target Python version: 3.13
+#
+# Install with:
+#   python -m pip install -r requirements.txt
+#
+# PyTorch note:
+# Install the PyTorch build appropriate for your CPU/CUDA environment.
+# See https://pytorch.org/get-started/locally/ if a platform-specific
+# installation command is required.
+
+# Core data processing and scientific computing
+numpy>=2.1.0
+pandas>=2.2.3
+scipy>=1.14.1
+scikit-learn>=1.6.0
+joblib>=1.4.2
+
+# Excel input support used by some data-processing scripts
+openpyxl>=3.1.5
+
+# Machine-learning predictors
+lightgbm>=4.6.0
+catboost>=1.2.8
+
+# Deep learning and multimodal feature extraction
+torch>=2.7.0
+transformers>=5.0.0,<6.0.0
+sentence-transformers>=6.0.0,<7.0.0
+Pillow>=11.0.0
+
+# Tabular foundation model
+tabicl>=2.2.1
+
+# Visualization
+matplotlib>=3.10.0

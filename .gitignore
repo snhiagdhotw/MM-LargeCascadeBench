@@ -1,0 +1,86 @@
+# ============================================================
+# MM-LargeCascadeBench - Git ignore rules
+# Python 3.13
+# ============================================================
+
+# Python bytecode and cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# IDE and editor settings
+.vscode/
+.idea/
+*.sublime-workspace
+*.sublime-project
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# Python packaging and build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Model weights and checkpoints
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.h5
+*.keras
+
+# Feature extraction and runtime caches
+.cache/
+cache/
+features_cache/
+hf_cache/
+torch_cache/
+
+# Temporary files and logs
+*.tmp
+*.temp
+*.bak
+*.log
+~$*
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Local experiment outputs (review before publishing)
+runs/
+outputs/
+lightning_logs/
+wandb/
+
+# Local databases and large binary artifacts
+*.db
+*.sqlite
+*.sqlite3
+
+# ============================================================
+# IMPORTANT:
+# Do not ignore all CSV, TSV, JSON, or the dataset/ directory.
+# This project may intentionally publish split IDs and derived
+# experimental results in these formats.
+#
+# Original third-party datasets, images, model weights, and
+# private/local files should be excluded explicitly or kept
+# outside the repository. These ignore rules do not remove
+# files that Git is already tracking.
+# ============================================================
