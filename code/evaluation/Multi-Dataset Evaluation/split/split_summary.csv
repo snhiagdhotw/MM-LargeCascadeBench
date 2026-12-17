@@ -1,0 +1,9 @@
+﻿dataset,source_train_count,source_validation_count,source_test_count,sampled_train_count,sampled_validation_count,sampled_test_count,sampled_total,random_seed_train,random_seed_validation,random_seed_test,split_source
+MathVision,1824,608,608,480,160,160,800,20261214,20261314,20261414,existing_dataset_split_id_file
+SEEDBench2_Plus,1366,455,456,480,160,160,800,20262214,20262314,20262414,existing_dataset_split_id_file
+BLINK_val,1140,380,381,480,160,160,800,20263214,20263314,20263414,existing_dataset_split_id_file
+WeMath,1044,348,348,480,160,160,800,20264214,20264314,20264414,existing_dataset_split_id_file
+MMStar,900,300,300,480,160,160,800,20265214,20265314,20265414,MMStar_new_split_ids_6-2-2.zip
+OCRBench,600,200,200,480,160,160,800,20266214,20266314,20266414,existing_dataset_split_id_file
+SimpleVQA,1215,405,405,480,160,160,800,20267214,20267314,20267414,existing_dataset_split_id_file
+MMMU_Pro_10c,1038,346,346,480,160,160,800,20268214,20268314,20268414,existing_dataset_split_id_file
