@@ -17,7 +17,10 @@ Stages:
           matrices are generated.
 
     Stage III:
-        - Optimize raw confidence thresholds for six predictors.
+        - Warm-start each predictor with its original fixed-order thresholds.
+        - Search model order and thresholds jointly on validation only.
+        - Keep Stage II training orders for the oracle and as reference files.
+        - Store the final order and gates together in each predictor's policy.json.
         - Optimize on validation accuracy; mean cumulative cost is only a
           tie-breaker among equal-accuracy threshold vectors.
         - The final model is always returned.
@@ -33,11 +36,8 @@ Stages:
           and three paper-ready figures.
 
 Input:
-    dataset/cascade/Mixed_8Datasets_train.csv
-    dataset/cascade/Mixed_8Datasets_val.csv
-    dataset/cascade/Mixed_8Datasets_test.csv
-
-    dataset/confidence/Mixed_8Datasets/<predictor>/prediction/
+    CASCADE_ROOT/split/Mixed_8Datasets_{train,val,test}.csv
+    CONFIDENCE_ROOT/<predictor>/prediction/
         <safe_model_name>_validation.csv
         <safe_model_name>_test.csv
 
@@ -50,13 +50,14 @@ Dependencies:
     numpy, pandas, scipy, matplotlib
 
 Run:
-    python mixed_8_datasets_stage1_stage2_stage3_evaluation.py
+    python mixed_8_datasets_joint_evaluation.py
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 from datetime import datetime
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -76,7 +77,17 @@ from scipy.sparse import csr_matrix, vstack
 # 1. USER CONFIGURATION
 # =============================================================================
 
+# Edit the input and output roots here. Keep the original directory layout by
+# default or replace any derived path with an absolute Path on your machine.
 PROJECT_ROOT = Path(r"MM-LargeCascadeBench")
+
+# Joint Stage II / III search settings. The first start is the old policy.
+MAX_ROUNDS = 6          # Maximum joint rounds per start
+EXTRA_STARTS = 4        # Perturbed starts after the warm start
+GATE_PASSES = 5         # Coordinate passes per proposed order
+DP_LIMIT = 14           # Exact conditional order and tail-gate subproblem
+LOCAL_MOVES = 12        # Swap/insertion trials above DP_LIMIT
+JOINT_SEED = 20261108
 
 DATASET_NAME = "Mixed_8Datasets"
 ID_COLUMN = "dataset_idx"
@@ -94,7 +105,8 @@ SOURCE_DATASETS = [
     "MMMU_Pro_10c",
 ]
 
-CASCADE_ROOT = PROJECT_ROOT / "code" / "evaluation"/"Multi-Dataset Evaluation"
+CASCADE_ROOT = PROJECT_ROOT / "code" / "evaluation" / "Multi-Dataset Evaluation"
+OUTPUT_ROOT = CASCADE_ROOT  # Example: Path(r"D:\results\Mixed_8Datasets")
 TRAIN_FILE = CASCADE_ROOT / "split" / "Mixed_8Datasets_train.csv"
 VALIDATION_FILE = CASCADE_ROOT / "split" / "Mixed_8Datasets_val.csv"
 TEST_FILE = CASCADE_ROOT / "split" / "Mixed_8Datasets_test.csv"
@@ -123,9 +135,7 @@ PREDICTORS = [
     "tabiclv2",
 ]
 
-CONFIDENCE_ROOT = (
-    PROJECT_ROOT / "code"  / "evaluation"/"Multi-Dataset Evaluation"
-)
+CONFIDENCE_ROOT = CASCADE_ROOT  # Or Path(r"D:\data\mixed_predictions")
 
 # Optional explicit prediction file overrides:
 # {(predictor, split, model_name): Path(...)}
@@ -150,7 +160,7 @@ RANDOM_GROUP_SEED = 20261214
 # Stage II: exact subset dynamic programming.
 MAX_EXACT_DP_MODELS = 20
 
-# Stage III: validation threshold optimization.
+# Fixed-order Stage III warm start. Keep the original seed and search limits.
 N_RESTARTS = 8
 MAX_PASSES = 8
 RANDOM_SEED = 20261214
@@ -160,6 +170,9 @@ INCLUDE_RANDOM_GROUPS_IN_TEST_EVALUATION = True
 FIGURE_FORMATS = ["png", "pdf", "svg"]
 FIGURE_DPI = 300
 ANNOTATE_MAIN_POINTS = True
+# True preserves the supplied mixed-data plots. Set False for the title-free
+# Method 2 style used by the individual benchmark comparisons.
+KEEP_ORIGINAL_FIGURE_STYLE = True
 COST_AXIS_SCALE = "log"
 
 PREDICTOR_COLORS = {
@@ -175,25 +188,17 @@ PREDICTOR_SHORT = {
     "logistic_regression": "LR",
     "mlp": "MLP",
     "catboost": "CatBoost",
-    "ft_transformer": "FTT",
+    "ft_transformer": "FTT" if KEEP_ORIGINAL_FIGURE_STYLE else "FT-Trans",
     "tabiclv2": "TabICLv2",
 }
 
 # Output roots follow the existing Stage I / Stage II / Stage III / evaluation
 # folder conventions. One shared timestamp identifies this complete run.
-STAGE1_ROOT = (
-    PROJECT_ROOT / "code" / "evaluation"/"Multi-Dataset Evaluation" / "stage I model_selection" / DATASET_NAME
-)
-STAGE2_ROOT = (
-    PROJECT_ROOT / "code" / "evaluation"/"Multi-Dataset Evaluation" / "stage II ordering_optimization" / DATASET_NAME
-)
-STAGE3_ROOT = (
-    PROJECT_ROOT / "code"  / "evaluation"/"Multi-Dataset Evaluation"/ "stage III threshold_optimization" / DATASET_NAME
-)
-EVALUATION_ROOT = PROJECT_ROOT / "code" / "evaluation" / "Multi-Dataset Evaluation"/ DATASET_NAME
-PIPELINE_METADATA_ROOT = (
-    PROJECT_ROOT / "code" /  "evaluation"/"Multi-Dataset Evaluation" / DATASET_NAME
-)
+STAGE1_ROOT = OUTPUT_ROOT / "stage I model_selection" / DATASET_NAME
+STAGE2_ROOT = OUTPUT_ROOT / "stage II ordering_optimization" / DATASET_NAME
+STAGE3_ROOT = OUTPUT_ROOT / "stage III threshold_optimization" / DATASET_NAME
+EVALUATION_ROOT = OUTPUT_ROOT / DATASET_NAME
+PIPELINE_METADATA_ROOT = OUTPUT_ROOT / DATASET_NAME
 
 # If True, existing output files are not overwritten because every run gets
 # its own timestamped folder.
@@ -1231,6 +1236,8 @@ def optimize_thresholds_max_accuracy(
         for stage in range(model_count - 1)
     ]
 
+    rows = np.arange(sample_count)
+    ranks = [np.searchsorted(g, confidence[:, j]) for j, g in enumerate(grids)]
     starts = []
     for fixed_stage in range(model_count):
         initial = np.full(model_count - 1, reject_all, dtype=np.float64)
@@ -1263,30 +1270,32 @@ def optimize_thresholds_max_accuracy(
             changed = False
 
             for stage in rng.permutation(model_count - 1):
-                proposals = np.tile(thresholds, (len(grids[stage]), 1))
-                proposals[:, stage] = grids[stage]
-
+                # The original dense proposal matrix costs O(samples * grid).
+                # Disable this gate and group its hit gains by score. Suffix sums
+                # evaluate every breakpoint. With nonnegative costs, the lowest
+                # maximizing threshold has the smallest cumulative cost.
+                proposal = thresholds.copy()
+                proposal[stage] = reject_all
+                _, _, bypass = simulate_thresholds_many(
+                    proposal, confidence, labels, cumulative_cost,
+                )
+                fallback = bypass[0]
+                gain = (labels[:, stage].astype(np.int32) -
+                        labels[rows, fallback].astype(np.int32)) * (fallback > stage)
+                bins = np.bincount(
+                    ranks[stage], weights=gain, minlength=len(grids[stage])
+                )
+                best_index = int(np.argmax(bins[::-1].cumsum()[::-1]))
+                proposal[stage] = grids[stage][best_index]
+                if proposal[stage] == thresholds[stage]:
+                    continue
                 proposal_correct, proposal_cost, _ = simulate_thresholds_many(
-                    proposals,
-                    confidence,
-                    labels,
-                    cumulative_cost,
+                    proposal, confidence, labels, cumulative_cost,
                 )
-                proposal_keys = [
-                    threshold_rank_key(correct_count, mean_cost)
-                    for correct_count, mean_cost in zip(
-                        proposal_correct,
-                        proposal_cost,
-                    )
-                ]
-
-                best_index = min(
-                    range(len(proposal_keys)),
-                    key=proposal_keys.__getitem__,
-                )
-                if proposal_keys[best_index] < current_key:
-                    thresholds = proposals[best_index].copy()
-                    current_key = proposal_keys[best_index]
+                proposal_key = threshold_rank_key(proposal_correct[0], proposal_cost[0])
+                if proposal_key < current_key:
+                    thresholds = proposal
+                    current_key = proposal_key
                     changed = True
 
             completed_passes = pass_index + 1
@@ -1327,6 +1336,314 @@ def optimize_thresholds_max_accuracy(
         "validation_mean_model_calls": float((stop + 1).mean()),
         "exact_global_optimum_guaranteed": False,
     }, stop, history
+
+
+# Joint search works in the original Stage II column coordinates. The final
+# permutation is applied to every matrix before the legacy exporters run.
+REJECT = float(np.nextafter(1.0, np.inf))
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+@dataclass(frozen=True)
+class JointData:
+    names: tuple[str, ...]
+    ids: np.ndarray
+    scores: np.ndarray
+    y: np.ndarray
+    costs: np.ndarray
+
+
+@dataclass(frozen=True)
+class Plan:
+    # Both tuples refer to the fixed validation column indices.
+    # gates[j] belongs to model j, irrespective of its current position.
+    # The current last gate is dormant and is always exported as null.
+    order: tuple[int, ...]
+    gates: tuple[float, ...]
+    hits: int
+    cost: float
+
+    @property
+    def key(self):
+        return -self.hits, self.cost
+
+    def thresholds(self):
+        return [self.gates[j] for j in self.order[:-1]] + [None]
+
+
+def simulate(d, order, gates):
+    count = len(d.ids)
+    active = np.ones(count, dtype=bool)
+    stop = np.full(count, -1, dtype=np.int32)
+    paid = np.zeros(count)
+    for j in order:
+        paid[active] += d.costs[active, j]
+        if j == order[-1]:
+            stop[active] = j
+            break
+        take = active & (d.scores[:, j] >= gates[j])
+        stop[take] = j
+        active[take] = False
+        if not active.any():
+            break
+    return stop, paid, d.y[np.arange(count), stop]
+
+
+def evaluate(d, order, gates):
+    _, costs, labels = simulate(d, order, gates)
+    return Plan(tuple(order), tuple(gates), int(labels.sum()), float(costs.mean()))
+
+
+def submask_totals(masks, weights):
+    """Return totals over all samples whose acceptance masks are subsets of R."""
+    k = weights.shape[1]
+    sums = np.empty((1 << k, k), dtype=np.float64)
+    for j in range(k):
+        sums[:, j] = np.bincount(masks, weights=weights[:, j], minlength=1 << k)
+    # Subset zeta transform. Row R now includes every mask contained in R.
+    for b in range(k):
+        parts = sums.reshape(-1, 2, 1 << b, k)
+        parts[:, 1] += parts[:, 0]
+    return sums
+
+
+class JointSearch:
+    def __init__(self, d, seed):
+        self.d = d
+        self.k = len(d.names)
+        self.rng = np.random.default_rng(seed)
+        self.rows = np.arange(len(d.ids))
+        self.grids, self.ranks = [], []
+        self.history = []
+        for j in range(self.k):
+            scores = d.scores[:, j]
+            grid = np.unique(np.r_[0.0, scores, REJECT])
+            self.grids.append(grid)
+            self.ranks.append(np.searchsorted(grid, scores))
+
+    def best_gate(self, j, gain):
+        # gain[i] is the change in hits if model j replaces the suffix for i.
+        # All tied scores switch together. The first maximum is cheapest because
+        # accepting more samples can only remove nonnegative downstream costs.
+        bins = np.bincount(self.ranks[j], weights=gain, minlength=len(self.grids[j]))
+        hits = bins[::-1].cumsum()[::-1]
+        return float(self.grids[j][np.argmax(hits)])
+
+    def refine(self, plan):
+        """Maximize over one threshold at a time, including every breakpoint."""
+        d = self.d
+        position = np.argsort(plan.order)
+        for _ in range(GATE_PASSES):
+            changed = False
+            for i in self.rng.permutation(self.k - 1):
+                j = plan.order[i]
+                gates = list(plan.gates)
+                gates[j] = REJECT
+                # With gate j disabled, an exit after position i indicates reach.
+                fallback, _, _ = simulate(d, plan.order, gates)
+                reached = position[fallback] > i
+                delta = (d.y[:, j] - d.y[self.rows, fallback]) * reached
+                gates[j] = self.best_gate(j, delta)
+                if gates[j] == plan.gates[j]:
+                    continue
+                trial = evaluate(d, plan.order, gates)
+                if trial.key < plan.key:
+                    plan, changed = trial, True
+            if not changed:
+                break
+        return plan
+
+    def reorder_dp(self, plan):
+        """Optimize the entire order AND the penultimate gate in one DP step.
+
+        For remaining set R, a sample reaches R iff no model outside R would
+        accept it at its current gate. For |R| >= 3, try every possible next
+        model and add the best value for R without that model. For |R| = 2,
+        jointly choose the penultimate model, its gate and the forced fallback.
+        Gates before the last two positions stay attached to their models.
+        This subproblem is exact, while the overall alternating search is not.
+        """
+        d, k = self.d, self.k
+        if k == 1:
+            return plan
+        full = (1 << k) - 1
+        accept = d.scores >= np.asarray(plan.gates)
+        masks = accept.astype(np.int64) @ (1 << np.arange(k, dtype=np.int64))
+        gains = submask_totals(masks, accept * d.y).astype(np.int64)
+        charges = submask_totals(masks, d.costs)
+        hits = [0] * (full + 1)
+        costs = [0.0] * (full + 1)
+        choice = [-1] * (full + 1)
+        tail_gate = {}
+        for r in range(1, full + 1):
+            size = r.bit_count()
+            if size < 2:
+                continue
+            if size == 2:
+                reached = (masks & (full ^ r)) == 0
+            best = None
+            for j in plan.order:
+                bit = 1 << j
+                if not r & bit:
+                    continue
+                rest = r ^ bit
+                if size == 2:
+                    last = rest.bit_length() - 1
+                    gain = (d.y[:, j] - d.y[:, last]) * reached
+                    gate = self.best_gate(j, gain)
+                    take = reached & (d.scores[:, j] >= gate)
+                    go = reached & ~take
+                    h = int(d.y[take, j].sum() + d.y[go, last].sum())
+                    c = float(charges[r, j] + d.costs[go, last].sum())
+                else:
+                    h = int(gains[r, j]) + hits[rest]
+                    c = float(charges[r, j]) + costs[rest]
+                if best is None or (-h, c) < best:
+                    best = (-h, c)
+                    hits[r], costs[r], choice[r] = h, c, j
+                    if size == 2:
+                        tail_gate[r] = gate
+        r = full
+        order, gates = [], list(plan.gates)
+        while r.bit_count() > 1:
+            j = choice[r]
+            order.append(j)
+            if r.bit_count() == 2:
+                gates[j] = tail_gate[r]
+            r ^= 1 << j
+        order.append(r.bit_length() - 1)
+        trial = evaluate(d, order, gates)
+        require(trial.hits == hits[full] and math.isclose(
+            trial.cost, costs[full] / len(d.ids), rel_tol=1e-9, abs_tol=1e-14),
+            "DP result does not match sample-level replay.")
+        return trial
+
+
+    def move(self, plan, change_gates):
+        order = list(plan.order)
+        a, b = map(int, self.rng.choice(self.k, 2, replace=False))
+        if self.rng.integers(2):
+            order[a], order[b] = order[b], order[a]
+        else:
+            order.insert(b, order.pop(a))
+        gates = list(plan.gates)
+        if change_gates:
+            n = int(self.rng.integers(1, min(3, self.k - 1) + 1))
+            for j in self.rng.choice(order[:-1], n, replace=False):
+                gates[j] = float(self.rng.choice(self.grids[j]))
+        return evaluate(self.d, order, gates)
+
+    def improve(self, plan):
+        # Retain the input even if the best reordering has an equal score.
+        # Refine each proposed order before deciding whether to accept it.
+        candidates = [plan, self.refine(plan)]
+        if self.k <= DP_LIMIT:
+            ranked = self.reorder_dp(plan)
+            candidates.append(self.refine(ranked))
+        else:
+            for move_id in range(LOCAL_MOVES):
+                candidates.append(self.refine(self.move(plan, move_id % 2 == 1)))
+        return min(candidates, key=lambda p: p.key)
+
+    def log(self, start, step, state, best):
+        # Preserve the original one-row-per-start search_history.csv format.
+        row = {
+            "start_id": start,
+            "completed_passes": step,
+            "correct_count": state.hits,
+            "accuracy": state.hits / len(self.d.ids),
+            "mean_cost": state.cost,
+        }
+        if step == 0:
+            self.history.append(row)
+        else:
+            self.history[-1] = row
+
+    def run(self, initial):
+        # The first evaluation is exactly the original Stage III policy.
+        best = initial
+        self.log(0, 0, initial, initial)
+        if self.k == 1:
+            return best
+        for start in range(EXTRA_STARTS + 1):
+            state = initial if start == 0 else self.move(best, True)
+            if start:
+                best = min(best, state, key=lambda p: p.key)
+                self.log(start, 0, state, best)
+            for step in range(1, MAX_ROUNDS + 1):
+                trial = self.improve(state)
+                best = min(best, trial, key=lambda p: p.key)
+                self.log(start, step, trial, best)
+                if trial.key >= state.key:
+                    break
+                state = trial
+        require(best.key <= initial.key, "Warm-start protection failed.")
+        return best
+
+
+def fit_joint_policy(
+    output_dir, group_id, predictor, frame, stage2_models, confidence, labels, costs
+):
+    """Compute the old Stage III solution, then optimize its order and gates."""
+    seed = deterministic_seed(group_id, predictor)
+    warm_gates, warm_metrics, warm_stop, history = optimize_thresholds_max_accuracy(
+        confidence, labels, costs, N_RESTARTS, MAX_PASSES, seed
+    )
+    count = len(stage2_models)
+    require(len(set(stage2_models)) == count and count > 0, "Invalid Stage II model set.")
+    require(confidence.shape == labels.shape == costs.shape == (len(frame), count),
+            "Stage II model columns and validation matrices do not match.")
+    data = JointData(
+        tuple(stage2_models), frame[ID_COLUMN].to_numpy(), confidence, labels, costs
+    )
+    initial = evaluate(data, range(count), [*warm_gates, REJECT])
+    require(initial.key == threshold_rank_key(
+        warm_metrics["validation_correct_count"], warm_metrics["validation_mean_cost"]
+    ), "Stage III warm-start replay failed.")
+    joint_key = f"{JOINT_SEED}/{DATASET_NAME}/{group_id}/{predictor}"
+    joint_seed = int.from_bytes(hashlib.sha256(joint_key.encode()).digest()[:4], "little")
+    search = JointSearch(data, joint_seed)
+    best = search.run(initial)
+    require(sorted(best.order) == list(range(count)), "Invalid joint permutation.")
+
+    # In the old schema stop is a position, not an original model index.
+    order = list(best.order)
+    models = [stage2_models[j] for j in order]
+    gates = np.asarray(best.thresholds()[:-1], dtype=np.float64)
+    scores = confidence[:, order]
+    y = labels[:, order]
+    c = costs[:, order]
+    hits, means, positions = simulate_thresholds_many(gates, scores, y, np.cumsum(c, axis=1))
+    stop = positions[0]
+    require(threshold_rank_key(hits[0], means[0]) == best.key <= initial.key,
+            "The exported policy failed validation replay or warm-start protection.")
+    if best == initial:
+        require(np.array_equal(stop, warm_stop), "Initial policy exit positions changed.")
+
+    # First retain the fixed-order starts, then append one row per joint start.
+    offset = len(history)
+    for row in search.history:
+        history.append({**row, "start_id": offset + row["start_id"]})
+    validation_metrics = {
+        "validation_accuracy": float(hits[0] / len(frame)),
+        "validation_correct_count": int(hits[0]),
+        "validation_mean_cost": float(means[0]),
+        "validation_total_cost": float(means[0] * len(frame)),
+        "validation_mean_model_calls": float((stop + 1).mean()),
+        "exact_global_optimum_guaranteed": count <= 2,
+        "joint_seed": joint_seed,
+    }
+    metrics, policy = save_threshold_policy(
+        output_dir=output_dir, group_id=group_id, predictor=predictor,
+        frame=frame, models=models, confidence=scores, labels=y, costs=c,
+        thresholds=gates, validation_metrics=validation_metrics, stop=stop,
+        history=history, validation_file=VALIDATION_FILE,
+    )
+    return metrics, policy, validation_metrics
 
 
 def save_threshold_policy(
@@ -1412,12 +1729,17 @@ def save_threshold_policy(
             "otherwise continue. The final model is always returned."
         ),
         "objective": (
-            "Maximize validation cascade accuracy. Among threshold sets with "
+            "Maximize validation cascade accuracy. Among joint policies with "
             "equal validation accuracy, minimize mean cumulative model cost."
         ),
         "search_algorithm": (
-            "Multi-start coordinate search over observed confidence breakpoints. "
-            "This heuristic does not guarantee a global optimum."
+            "Warm-started joint order and threshold optimization. "
+            "Training oracle DP and fixed-order validation search initialize each policy. "
+            f"Conditional subset DP up to {DP_LIMIT} models with a free penultimate gate. "
+            f"Above that limit use {LOCAL_MOVES} local order moves. "
+            f"Joint seed {validation_metrics['joint_seed']}, extra starts {EXTRA_STARTS}, "
+            f"rounds per start {MAX_ROUNDS}, gate passes {GATE_PASSES}. "
+            "History lists fixed-order starts followed by joint starts."
         ),
         "confidence_type": "raw uncalibrated confidence",
         "confidence_predictor_cost_included": False,
@@ -1457,7 +1779,7 @@ def run_stage3(
     model_to_index = {
         model: index for index, model in enumerate(candidate_models)
     }
-    main_thresholds = {}
+    main_policies = {}
     main_validation_metrics = {}
     main_threshold_records = []
 
@@ -1480,45 +1802,19 @@ def run_stage3(
         )
 
         seed = deterministic_seed("method2", predictor)
-        thresholds, validation_metrics, stop, history = (
-            optimize_thresholds_max_accuracy(
-                confidence=validation_conf,
-                labels=ordered_validation_labels,
-                costs=ordered_validation_costs,
-                restarts=N_RESTARTS,
-                max_passes=MAX_PASSES,
-                seed=seed,
-            )
+        _, policy, validation_metrics = fit_joint_policy(
+            main_root / predictor, "method2", predictor, validation_frame,
+            ordered_models, validation_conf, ordered_validation_labels, ordered_validation_costs,
         )
-
-        predictor_dir = main_root / predictor
-        metrics, policy = save_threshold_policy(
-            output_dir=predictor_dir,
-            group_id="method2",
-            predictor=predictor,
-            frame=validation_frame,
-            models=ordered_models,
-            confidence=validation_conf,
-            labels=ordered_validation_labels,
-            costs=ordered_validation_costs,
-            thresholds=thresholds,
-            validation_metrics=validation_metrics,
-            stop=stop,
-            history=history,
-            validation_file=VALIDATION_FILE,
-        )
-
-        main_thresholds[predictor] = thresholds
+        main_policies[predictor] = policy
         main_validation_metrics[predictor] = validation_metrics
         main_threshold_records.append({
             "dataset": DATASET_NAME,
             "method": "method2",
             "predictor": predictor,
             "model_count": len(ordered_models),
-            "model_order": " -> ".join(ordered_models),
-            "threshold_vector": json.dumps(
-                [float(value) for value in thresholds] + [None]
-            ),
+            "model_order": " -> ".join(policy["model_order"]),
+            "threshold_vector": json.dumps(policy["thresholds"]),
             "validation_accuracy": validation_metrics["validation_accuracy"],
             "validation_mean_cost": validation_metrics["validation_mean_cost"],
             "validation_mean_model_calls": validation_metrics["validation_mean_model_calls"],
@@ -1550,7 +1846,7 @@ def run_stage3(
     random_root.mkdir(parents=True, exist_ok=True)
     random_metrics = []
     random_failures = []
-    random_thresholds = {}
+    random_policies = {}
     random_order_by_id = {
         row["group_id"]: row for row in random_order_records
     }
@@ -1581,33 +1877,11 @@ def run_stage3(
                     ordered_group_models,
                 )
                 seed = deterministic_seed(group_id, predictor)
-                thresholds, validation_metrics, stop, history = (
-                    optimize_thresholds_max_accuracy(
-                        confidence=group_confidence,
-                        labels=group_labels,
-                        costs=group_costs,
-                        restarts=N_RESTARTS,
-                        max_passes=MAX_PASSES,
-                        seed=seed,
-                    )
+                metrics, policy, _ = fit_joint_policy(
+                    group_output / predictor, group_id, predictor, validation_frame,
+                    ordered_group_models, group_confidence, group_labels, group_costs,
                 )
-
-                metrics, _ = save_threshold_policy(
-                    output_dir=group_output / predictor,
-                    group_id=group_id,
-                    predictor=predictor,
-                    frame=validation_frame,
-                    models=ordered_group_models,
-                    confidence=group_confidence,
-                    labels=group_labels,
-                    costs=group_costs,
-                    thresholds=thresholds,
-                    validation_metrics=validation_metrics,
-                    stop=stop,
-                    history=history,
-                    validation_file=VALIDATION_FILE,
-                )
-                random_thresholds[(group_id, predictor)] = thresholds.copy()
+                random_policies[(group_id, predictor)] = policy
                 metrics["stage2_optimal_order_id"] = order_record[
                     "exact_optimal_order_id"
                 ]
@@ -1626,6 +1900,8 @@ def run_stage3(
                 )
                 traceback.print_exc()
 
+        # Preserve the group-level Stage II reference. Each predictor has its
+        # own final order in its policy.json and thresholds.csv.
         order_row = {
             "group_id": group_id,
             "group_size": len(ordered_group_models),
@@ -1682,7 +1958,7 @@ def run_stage3(
             "dataset": DATASET_NAME,
             "optimization_objective": (
                 "Maximize validation accuracy; minimize mean cumulative cost "
-                "only as a tie-breaker among equal-accuracy threshold sets."
+                "only as a tie-breaker among equal-accuracy joint policies."
             ),
             "predictors": PREDICTORS,
             "method": "method2",
@@ -1701,11 +1977,11 @@ def run_stage3(
     )
 
     return {
-        "main_thresholds": main_thresholds,
+        "main_policies": main_policies,
         "main_validation_metrics": main_validation_metrics,
         "random_metrics": random_metrics,
         "random_order_by_id": random_order_by_id,
-        "random_thresholds": random_thresholds,
+        "random_policies": random_policies,
     }
 
 
@@ -1932,9 +2208,9 @@ def draw_system_scatter(
                 positive_random["accuracy"],
                 positive_random["mean_cost"],
                 marker="o",
-                s=18,
+                s=18 if KEEP_ORIGINAL_FIGURE_STYLE else 22,
                 color="grey",
-                alpha=0.25,
+                alpha=0.25 if KEEP_ORIGINAL_FIGURE_STYLE else 0.28,
                 edgecolors="none",
                 zorder=1,
                 label="Random combinations",
@@ -1947,7 +2223,7 @@ def draw_system_scatter(
         ax.scatter(
             row["accuracy"],
             row["mean_cost"],
-            marker="o",
+            marker="o" if KEEP_ORIGINAL_FIGURE_STYLE else "s",
             s=145,
             facecolors=PREDICTOR_COLORS[row["predictor"]],
             edgecolors="black",
@@ -1976,7 +2252,7 @@ def draw_system_scatter(
             zorder=8,
         )
         ax.annotate(
-            "Oracle ideal",
+            "Oracle ideal" if KEEP_ORIGINAL_FIGURE_STYLE else "Oracle method2",
             (row["accuracy"], row["mean_cost"]),
             xytext=(8, 8),
             textcoords="offset points",
@@ -1996,7 +2272,7 @@ def draw_system_scatter(
             row["accuracy"],
             row["mean_cost"],
             marker=baseline_markers[row["predictor"]],
-            s=250,
+            s=250 if KEEP_ORIGINAL_FIGURE_STYLE else 260,
             color="black",
             edgecolors="white",
             linewidths=0.8,
@@ -2029,10 +2305,11 @@ def draw_system_scatter(
         "Mean Cumulative Cost per Question"
         + (" (log scale)" if COST_AXIS_SCALE == "log" else "")
     )
-    ax.set_title(
-        "Mixed 8-Dataset: Method 2 Cascade and Baseline Comparison"
-        + (" with Random Groups" if include_random else "")
-    )
+    if KEEP_ORIGINAL_FIGURE_STYLE:
+        ax.set_title(
+            "Mixed 8-Dataset: Method 2 Cascade and Baseline Comparison"
+            + (" with Random Groups" if include_random else "")
+        )
     ax.grid(True, which="both", linestyle="--", alpha=0.25)
     ax.set_axisbelow(True)
 
@@ -2098,8 +2375,8 @@ def draw_method_vs_oracle(
         ax.scatter(
             row["accuracy"],
             row["mean_cost"],
-            marker="o",
-            s=150,
+            marker="o" if KEEP_ORIGINAL_FIGURE_STYLE else "s",
+            s=150 if KEEP_ORIGINAL_FIGURE_STYLE else 145,
             facecolors=PREDICTOR_COLORS[row["predictor"]],
             edgecolors="black",
             linewidths=0.8,
@@ -2125,7 +2402,7 @@ def draw_method_vs_oracle(
             zorder=8,
         )
         ax.annotate(
-            "Oracle ideal",
+            "Oracle ideal" if KEEP_ORIGINAL_FIGURE_STYLE else "Oracle method2",
             (row["accuracy"], row["mean_cost"]),
             xytext=(8, 8),
             textcoords="offset points",
@@ -2138,7 +2415,8 @@ def draw_method_vs_oracle(
     ax.set_xlim(0, 1.02)
     ax.set_xlabel("Test Accuracy")
     ax.set_ylabel("Mean Cumulative Cost per Question (log scale)")
-    ax.set_title("Method 2: Confidence Cascades vs. Oracle Ideal")
+    if KEEP_ORIGINAL_FIGURE_STYLE:
+        ax.set_title("Method 2: Confidence Cascades vs. Oracle Ideal")
     ax.grid(True, which="both", linestyle="--", alpha=0.25)
 
     handles = [
@@ -2160,6 +2438,39 @@ def draw_method_vs_oracle(
     save_figure(fig, evaluation_dir / "03_methods_vs_oracle_ideal")
 
 
+def replay_joint_policy(
+    policy, predictor, group_id, stage2_models, model_to_index,
+    test_labels, test_costs, confidence_cache, test_frame,
+):
+    """Replay the exact validation policy, including its own forced last model."""
+    models = policy["model_order"]
+    levels = policy["thresholds"]
+    expected_group = "method2" if group_id is None else group_id
+    require(policy["group_id"] == expected_group and policy["predictor"] == predictor,
+            f"Wrong policy for {expected_group}/{predictor}.")
+    require(len(models) == len(stage2_models) and set(models) == set(stage2_models),
+            f"Stage I model set changed in {expected_group}/{predictor}.")
+    require(len(levels) == len(models) and levels[-1] is None,
+            f"Missing forced last model for {expected_group}/{predictor}.")
+    thresholds = np.asarray(levels[:-1], dtype=np.float64)
+    require(np.isfinite(thresholds).all() and
+            ((thresholds >= 0) & (thresholds <= REJECT)).all(),
+            f"Invalid thresholds for {expected_group}/{predictor}.")
+    indices = [model_to_index[m] for m in models]
+    return simulate_cascade(
+        system_type="confidence_cascade" if group_id is None else "random_confidence_cascade",
+        method=expected_group,
+        predictor=predictor,
+        group_id=group_id,
+        models=models,
+        labels=test_labels[:, indices],
+        costs=test_costs[:, indices],
+        confidence=confidence_matrix(confidence_cache, predictor, "test", models),
+        thresholds=thresholds,
+        frame=test_frame,
+    )
+
+
 def run_test_evaluation(
     evaluation_dir: Path,
     test_frame: pd.DataFrame,
@@ -2173,8 +2484,8 @@ def run_test_evaluation(
     order_indices: list[int],
     random_groups: list[dict],
     random_order_records: list[dict],
-    main_thresholds: dict,
-    random_thresholds: dict,
+    main_policies: dict,
+    random_policies: dict,
     confidence_cache: dict,
 ):
     evaluation_dir.mkdir(parents=True, exist_ok=True)
@@ -2184,7 +2495,7 @@ def run_test_evaluation(
     }
     test_ids = test_frame[ID_COLUMN].astype(str).to_numpy()
 
-    # Main Method 2 cascade and its oracle.
+    # The oracle alone uses the original training DP order.
     main_indices = [model_to_index[model] for model in ordered_models]
     main_labels = test_labels_all[:, main_indices]
     main_costs = test_costs_all[:, main_indices]
@@ -2210,23 +2521,9 @@ def run_test_evaluation(
     stage_rows.extend(oracle_stages)
 
     for predictor in PREDICTORS:
-        test_conf = confidence_matrix(
-            confidence_cache,
-            predictor,
-            "test",
-            ordered_models,
-        )
-        metrics, details, stages = simulate_cascade(
-            system_type="confidence_cascade",
-            method="method2",
-            predictor=predictor,
-            group_id=None,
-            models=ordered_models,
-            labels=main_labels,
-            costs=main_costs,
-            confidence=test_conf,
-            thresholds=main_thresholds[predictor],
-            frame=test_frame,
+        metrics, details, stages = replay_joint_policy(
+            main_policies[predictor], predictor, None, ordered_models,
+            model_to_index, test_labels_all, test_costs_all, confidence_cache, test_frame,
         )
         result_rows.append(metrics)
         detail_frames.append(details)
@@ -2285,30 +2582,12 @@ def run_test_evaluation(
                     key=lambda key: int(key.split("_")[1]),
                 )
             ]
-            indices = [model_to_index[model] for model in ordered_group_models]
-            group_labels = test_labels_all[:, indices]
-            group_costs = test_costs_all[:, indices]
-
             for predictor in PREDICTORS:
                 try:
-                    group_confidence = confidence_matrix(
-                        confidence_cache,
-                        predictor,
-                        "test",
-                        ordered_group_models,
-                    )
-                    thresholds = random_thresholds[(group_id, predictor)]
-                    metrics, details, stages = simulate_cascade(
-                        system_type="random_confidence_cascade",
-                        method=group_id,
-                        predictor=predictor,
-                        group_id=group_id,
-                        models=ordered_group_models,
-                        labels=group_labels,
-                        costs=group_costs,
-                        confidence=group_confidence,
-                        thresholds=thresholds,
-                        frame=test_frame,
+                    metrics, details, stages = replay_joint_policy(
+                        random_policies[(group_id, predictor)], predictor, group_id,
+                        ordered_group_models, model_to_index, test_labels_all,
+                        test_costs_all, confidence_cache, test_frame,
                     )
                     metrics["stage2_optimal_order_id"] = order_record[
                         "exact_optimal_order_id"
@@ -2423,6 +2702,10 @@ def run_test_evaluation(
 # =============================================================================
 
 def main():
+    limits = (MAX_ROUNDS, EXTRA_STARTS, GATE_PASSES, DP_LIMIT, LOCAL_MOVES)
+    require(all(type(n) is int for n in limits) and EXTRA_STARTS >= 0
+            and min(MAX_ROUNDS, GATE_PASSES, LOCAL_MOVES) >= 1 and 2 <= DP_LIMIT <= 16,
+            "Invalid joint search limits. Use positive integers and 2 <= DP_LIMIT <= 16.")
     started = time.perf_counter()
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
@@ -2536,7 +2819,7 @@ def main():
     )
 
     # ---------------------------------------------------------------------
-    # Stage III: optimize Method 2 and random-group thresholds on validation.
+    # Stage III: warm start, then jointly optimize every order and threshold on validation.
     # ---------------------------------------------------------------------
     stage3 = run_stage3(
         stage3_dir=stage3_dir,
@@ -2553,7 +2836,7 @@ def main():
     )
 
     # ---------------------------------------------------------------------
-    # Evaluation: test only; no test-set threshold optimization.
+    # Evaluation uses the frozen, predictor-specific orders and thresholds.
     # ---------------------------------------------------------------------
     test_summary, test_details, stage_statistics = run_test_evaluation(
         evaluation_dir=evaluation_dir,
@@ -2568,8 +2851,8 @@ def main():
         order_indices=order_indices,
         random_groups=random_groups,
         random_order_records=random_order_records,
-        main_thresholds=stage3["main_thresholds"],
-        random_thresholds=stage3["random_thresholds"],
+        main_policies=stage3["main_policies"],
+        random_policies=stage3["random_policies"],
         confidence_cache=confidence_cache,
     )
 
